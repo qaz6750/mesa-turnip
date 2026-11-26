@@ -38,7 +38,10 @@ tu_wsi_init(struct tu_physical_device *physical_device)
 {
    VkResult result;
 
-   const struct wsi_device_options options = { .sw_device = false };
+   struct wsi_device_options options = {};
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   options.sw_device = true;
+#endif
    result = wsi_device_init(&physical_device->wsi_device,
                             tu_physical_device_to_handle(physical_device),
                             tu_wsi_proc_addr,
@@ -49,7 +52,7 @@ tu_wsi_init(struct tu_physical_device *physical_device)
    if (result != VK_SUCCESS)
       return result;
 
-   physical_device->wsi_device.supports_modifiers = true;
+   physical_device->wsi_device.supports_modifiers = !options.sw_device;
    physical_device->wsi_device.can_present_on_device =
       tu_wsi_can_present_on_device;
 

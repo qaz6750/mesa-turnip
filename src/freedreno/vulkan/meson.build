@@ -119,7 +119,7 @@ if with_tu_wddm
   tu_deps += [cpp.find_library('dxgi'), cpp.find_library('gdi32')]
 endif
 
-tu_wsi = false
+tu_wsi = with_platform_windows and with_tu_wddm
 
 if with_platform_x11
   tu_deps += dep_xcb_dri3

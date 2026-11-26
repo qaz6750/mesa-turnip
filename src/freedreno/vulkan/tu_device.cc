@@ -161,6 +161,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    .KHR_wayland_surface                 = true,
 #endif
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(TU_HAS_WDDM)
+   .KHR_win32_surface                   = true,
+#endif
 #ifdef VK_USE_PLATFORM_XCB_KHR
    .KHR_xcb_surface                     = true,
 #endif
@@ -268,7 +271,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
       .KHR_present_id = true,
       .KHR_present_id2 = true,
       .KHR_present_wait = true,
@@ -375,7 +378,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
       .EXT_present_timing = device->info->props.has_persistent_counter,
 #endif
       .EXT_primitive_restart_index = true,
@@ -419,7 +422,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .ANDROID_native_buffer = has_gralloc,
       .ARM_rasterization_order_attachment_access = true,
       .GOOGLE_decorate_string = true,
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&device->instance->vk, &device->instance->drirc.options),
 #endif
       .GOOGLE_hlsl_functionality1 = true,
@@ -648,7 +651,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_pipeline_executable_properties */
    features->pipelineExecutableInfo = true;
 
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
    /* VK_KHR_present_id */
    features->presentId = true;
 
@@ -897,6 +900,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_swapchain_maintenance1 */
    features->swapchainMaintenance1 = true;
 
+#endif
+
+#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
    /* VK_KHR_present_id2 */
    features->presentId2 = true;
 
@@ -954,7 +960,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* QCOM_multiview_per_view_render_areas */
    features->multiviewPerViewRenderAreas = true;
 
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
    /* VK_EXT_present_timing */
    features->presentTiming = true;
    features->presentAtRelativeTime = true;
