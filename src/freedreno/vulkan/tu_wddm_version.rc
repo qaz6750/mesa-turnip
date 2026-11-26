@@ -1,0 +1,29 @@
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 20,15,10,5526
+ PRODUCTVERSION 20,15,10,5526
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "K40 Pro Freedreno Project"
+            VALUE "FileDescription", "Mesa Turnip Vulkan installable client driver"
+            VALUE "FileVersion", "20.15.10.5526"
+            VALUE "InternalName", "vulkan_freedreno"
+            VALUE "OriginalFilename", "vulkan_freedreno.dll"
+            VALUE "ProductName", "Mesafreedreno Haydn"
+            VALUE "ProductVersion", "20.15.10.5526"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
