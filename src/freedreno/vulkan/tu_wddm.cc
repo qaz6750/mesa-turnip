@@ -6,7 +6,6 @@
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
 #include <d3dkmthk.h>
-#include <dxgi1_2.h>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -97,17 +96,11 @@ wddm_param(tu_wddm_device &device, uint32_t param, uint64_t *value)
 }
 
 static VkResult
-wddm_open(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
+wddm_query(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
 {
-   D3DKMT_OPENADAPTERFROMLUID open = {};
-   open.AdapterLuid = luid;
-   if (D3DKMTOpenAdapterFromLuid(&open) != 0)
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   device->adapter = open.hAdapter;
-
    qcdx_adapter_info info = {};
    D3DKMT_QUERYADAPTERINFO query = {};
-   query.hAdapter = open.hAdapter;
+   query.hAdapter = device->adapter;
    query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
    query.pPrivateDriverData = &info;
    query.PrivateDriverDataSize = sizeof(info);
@@ -116,7 +109,7 @@ wddm_open(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    D3DKMT_CREATEDEVICE create = {};
-   create.hAdapter = open.hAdapter;
+   create.hAdapter = device->adapter;
    if (D3DKMTCreateDevice(&create) != 0)
       return VK_ERROR_INITIALIZATION_FAILED;
    device->device = create.hDevice;
@@ -154,40 +147,38 @@ wddm_open(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
 VkResult
 tu_wddm_enumerate_adapters(void *data, VkResult (*add)(void *, const tu_wddm_adapter *))
 {
-   IDXGIFactory1 *factory;
-   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+   /* The D3D UMD can enter Turnip while DXGI is creating a device.
+    * Enumerate through the kernel so discovery cannot re-enter DXGI. */
+   D3DKMT_ENUMADAPTERS2 list = {};
+   std::unique_ptr<D3DKMT_ADAPTERINFO[]> adapters;
+   NTSTATUS status;
+   do {
+      list = {};
+      status = D3DKMTEnumAdapters2(&list);
+      if (status < 0 || !list.NumAdapters)
+         return status < 0 ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
+      adapters.reset(new (std::nothrow) D3DKMT_ADAPTERINFO[list.NumAdapters]{});
+      if (!adapters)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      list.pAdapters = adapters.get();
+      status = D3DKMTEnumAdapters2(&list);
+   } while (status == STATUS_BUFFER_TOO_SMALL);
+   if (status < 0)
       return VK_ERROR_INITIALIZATION_FAILED;
 
    VkResult result = VK_SUCCESS;
-   for (UINT i = 0; result == VK_SUCCESS; ++i) {
-      IDXGIAdapter1 *dxgi;
-      HRESULT hr = factory->EnumAdapters1(i, &dxgi);
-      if (hr == DXGI_ERROR_NOT_FOUND)
-         break;
-      if (FAILED(hr)) {
-         result = VK_ERROR_INITIALIZATION_FAILED;
-         break;
-      }
-
-      DXGI_ADAPTER_DESC1 desc;
-      hr = dxgi->GetDesc1(&desc);
-      dxgi->Release();
-      if (FAILED(hr)) {
-         result = VK_ERROR_INITIALIZATION_FAILED;
-         break;
-      }
-      if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-         continue;
-
+   for (UINT i = 0; i < list.NumAdapters; ++i) {
       tu_wddm_device device = {};
+      device.adapter = adapters[i].hAdapter;
+      if (result != VK_SUCCESS)
+         continue;
       tu_wddm_adapter adapter = {};
-      result = wddm_open(desc.AdapterLuid, &device, &adapter);
+      result = wddm_query(adapters[i].AdapterLuid, &device, &adapter);
       if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
          result = VK_SUCCESS;
       else if (result == VK_SUCCESS)
          result = add(data, &adapter);
    }
-   factory->Release();
    return result;
 }
 
@@ -202,7 +193,14 @@ tu_wddm_device_create(uint64_t adapter_luid, tu_wddm_device **out)
    LUID luid;
    memcpy(&luid, &adapter_luid, sizeof(luid));
    tu_wddm_adapter info = {};
-   VkResult result = wddm_open(luid, device, &info);
+   D3DKMT_OPENADAPTERFROMLUID open = {};
+   open.AdapterLuid = luid;
+   if (D3DKMTOpenAdapterFromLuid(&open) != 0) {
+      delete device;
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+   device->adapter = open.hAdapter;
+   VkResult result = wddm_query(luid, device, &info);
    if (result == VK_SUCCESS) {
       D3DKMT_CREATEPAGINGQUEUE paging = {};
       paging.hDevice = device->device;
