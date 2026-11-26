@@ -1,0 +1,533 @@
+#include "tu_wddm.h"
+
+#define WIN32_NO_STATUS
+#include <windows.h>
+#include <winternl.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
+#include <d3dkmthk.h>
+#include <dxgi1_2.h>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string.h>
+
+#include <qcdx_escape.h>
+#include <msm_drm_k.h>
+
+struct tu_wddm_device {
+   D3DKMT_HANDLE adapter;
+   D3DKMT_HANDLE device;
+   D3DKMT_CREATEPAGINGQUEUE paging;
+   D3DKMT_HANDLE context;
+   std::mutex submit_mutex;
+   uint64_t minimum_address;
+   std::atomic<bool> lost{false};
+
+   ~tu_wddm_device()
+   {
+      if (context) {
+         D3DKMT_DESTROYCONTEXT destroy = {context};
+         D3DKMTDestroyContext(&destroy);
+      }
+      if (paging.hPagingQueue) {
+         D3DDDI_DESTROYPAGINGQUEUE destroy = {paging.hPagingQueue};
+         D3DKMTDestroyPagingQueue(&destroy);
+      }
+      if (device) {
+         D3DKMT_DESTROYDEVICE destroy = {device};
+         D3DKMTDestroyDevice(&destroy);
+      }
+      if (adapter) {
+         D3DKMT_CLOSEADAPTER close = {adapter};
+         D3DKMTCloseAdapter(&close);
+      }
+   }
+};
+
+static bool
+wddm_device_status(tu_wddm_device &device, NTSTATUS status)
+{
+   if (status == STATUS_DEVICE_REMOVED || status == STATUS_GRAPHICS_ADAPTER_WAS_RESET ||
+       status == STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE)
+      device.lost = true;
+   return status >= 0;
+}
+
+template<typename T>
+static int
+wddm_escape(tu_wddm_device &device, unsigned nr, T *value, D3DKMT_HANDLE context = 0)
+{
+   static_assert(sizeof(T) <= QCDX_ESC_MAX_DATA);
+   qcdx_escape packet = {};
+   packet.magic = QCDX_ESC_MAGIC;
+   packet.nr = nr;
+   packet.size = sizeof(T);
+   packet.ret = -1;
+   memcpy(packet.data, value, sizeof(T));
+
+   D3DKMT_ESCAPE escape = {};
+   escape.hAdapter = device.adapter;
+   escape.hDevice = device.device;
+   escape.hContext = context;
+   escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+   escape.pPrivateDriverData = &packet;
+   escape.PrivateDriverDataSize = sizeof(packet);
+   if (!wddm_device_status(device, D3DKMTEscape(&escape)) || packet.magic != QCDX_ESC_MAGIC ||
+       packet.nr != nr || packet.size != sizeof(T))
+      return -5;
+   if (packet.ret == -19)
+      device.lost = true;
+   if (!packet.ret)
+      memcpy(value, packet.data, sizeof(T));
+   return packet.ret;
+}
+
+static bool
+wddm_param(tu_wddm_device &device, uint32_t param, uint64_t *value)
+{
+   drm_msm_param request = {};
+   request.pipe = MSM_PIPE_3D0;
+   request.param = param;
+   if (wddm_escape(device, DRM_COMMAND_BASE + DRM_MSM_GET_PARAM, &request) != 0)
+      return false;
+   *value = request.value;
+   return true;
+}
+
+static VkResult
+wddm_open(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
+{
+   D3DKMT_OPENADAPTERFROMLUID open = {};
+   open.AdapterLuid = luid;
+   if (D3DKMTOpenAdapterFromLuid(&open) != 0)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   device->adapter = open.hAdapter;
+
+   qcdx_adapter_info info = {};
+   D3DKMT_QUERYADAPTERINFO query = {};
+   query.hAdapter = open.hAdapter;
+   query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+   query.pPrivateDriverData = &info;
+   query.PrivateDriverDataSize = sizeof(info);
+   if (D3DKMTQueryAdapterInfo(&query) != 0 || info.magic != QCDX_ESC_MAGIC ||
+       !(info.features & QCDX_CAP_VIDMM_GPUVA))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   D3DKMT_CREATEDEVICE create = {};
+   create.hAdapter = open.hAdapter;
+   if (D3DKMTCreateDevice(&create) != 0)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   device->device = create.hDevice;
+
+   qcdx_capabilities caps = {};
+   caps.size = sizeof(caps);
+   caps.abi_major = QCDX_ABI_MAJOR;
+   caps.abi_minor = QCDX_ABI_MINOR;
+   int err = wddm_escape(*device, QCDX_NR_CAPABILITIES, &caps);
+   if (err == -38)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   if (err)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   const unsigned required = QCDX_CAP_RENDER_REQUIRED | QCDX_CAP_VIDMM_GPUVA;
+   if (caps.size != sizeof(caps) || caps.abi_major != QCDX_ABI_MAJOR ||
+       caps.abi_minor < QCDX_ABI_MINOR || (caps.features & required) != required)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   uint64_t bank_bit;
+   if (!wddm_param(*device, MSM_PARAM_HIGHEST_BANK_BIT, &bank_bit) ||
+       bank_bit >= 64 || !wddm_param(*device, MSM_PARAM_GMEM_BASE, &adapter->gmem_base) ||
+       !wddm_param(*device, MSM_PARAM_VA_SIZE, &adapter->va_size) || !adapter->va_size)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   static_assert(sizeof(luid) == sizeof(adapter->luid));
+   memcpy(&adapter->luid, &luid, sizeof(luid));
+   adapter->minimum_address = device->minimum_address = info.minimum_address;
+   adapter->gpu_id = caps.gpu_id;
+   adapter->chip_id = caps.chip_id;
+   adapter->gmem_size = caps.gmem_size;
+   adapter->highest_bank_bit = bank_bit;
+   adapter->max_bos = QCDX_MAX_SUBMIT_BOS;
+   return VK_SUCCESS;
+}
+
+VkResult
+tu_wddm_enumerate_adapters(void *data, VkResult (*add)(void *, const tu_wddm_adapter *))
+{
+   IDXGIFactory1 *factory;
+   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   VkResult result = VK_SUCCESS;
+   for (UINT i = 0; result == VK_SUCCESS; ++i) {
+      IDXGIAdapter1 *dxgi;
+      HRESULT hr = factory->EnumAdapters1(i, &dxgi);
+      if (hr == DXGI_ERROR_NOT_FOUND)
+         break;
+      if (FAILED(hr)) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         break;
+      }
+
+      DXGI_ADAPTER_DESC1 desc;
+      hr = dxgi->GetDesc1(&desc);
+      dxgi->Release();
+      if (FAILED(hr)) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         break;
+      }
+      if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+         continue;
+
+      tu_wddm_device device = {};
+      tu_wddm_adapter adapter = {};
+      result = wddm_open(desc.AdapterLuid, &device, &adapter);
+      if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+         result = VK_SUCCESS;
+      else if (result == VK_SUCCESS)
+         result = add(data, &adapter);
+   }
+   factory->Release();
+   return result;
+}
+
+VkResult
+tu_wddm_device_create(uint64_t adapter_luid, tu_wddm_device **out)
+{
+   *out = nullptr;
+   auto *device = new (std::nothrow) tu_wddm_device{};
+   if (!device)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   LUID luid;
+   memcpy(&luid, &adapter_luid, sizeof(luid));
+   tu_wddm_adapter info = {};
+   VkResult result = wddm_open(luid, device, &info);
+   if (result == VK_SUCCESS) {
+      D3DKMT_CREATEPAGINGQUEUE paging = {};
+      paging.hDevice = device->device;
+      paging.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+      if (D3DKMTCreatePagingQueue(&paging) == 0)
+         device->paging = paging;
+      else
+         result = VK_ERROR_INITIALIZATION_FAILED;
+   }
+   if (result != VK_SUCCESS) {
+      delete device;
+      return result;
+   }
+
+   *out = device;
+   return VK_SUCCESS;
+}
+
+void
+tu_wddm_device_destroy(tu_wddm_device *device)
+{
+   delete device;
+}
+
+static VkResult
+wddm_lose_device(tu_wddm_device *device)
+{
+   device->lost = true;
+   return VK_ERROR_DEVICE_LOST;
+}
+
+static VkResult
+wddm_wait_paging(tu_wddm_device *device, uint64_t fence)
+{
+   if (!fence)
+      return wddm_lose_device(device);
+   auto *completed = static_cast<volatile LONG64 *>(device->paging.FenceValueCPUVirtualAddress);
+   if (completed && uint64_t(ReadAcquire64(completed)) >= fence)
+      return VK_SUCCESS;
+
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+   wait.hDevice = device->device;
+   wait.ObjectCount = 1;
+   wait.ObjectHandleArray = &device->paging.hSyncObject;
+   wait.FenceValueArray = &fence;
+   if (D3DKMTWaitForSynchronizationObjectFromCpu(&wait) != STATUS_SUCCESS)
+      return wddm_lose_device(device);
+   return VK_SUCCESS;
+}
+
+VkResult
+tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo)
+{
+   tu_wddm_bo owned = *bo;
+   *bo = {};
+   if (device->lost)
+      return VK_ERROR_DEVICE_LOST;
+
+   if (owned.iova) {
+      D3DKMT_FREEGPUVIRTUALADDRESS release = {};
+      release.hAdapter = device->adapter;
+      release.BaseAddress = owned.iova;
+      release.Size = (uint64_t(owned.size) + 65535) & ~UINT64_C(65535);
+      if (D3DKMTFreeGpuVirtualAddress(&release) != 0)
+         return wddm_lose_device(device);
+   }
+
+   if (owned.allocation) {
+      D3DKMT_DESTROYALLOCATION2 release = {};
+      release.hDevice = device->device;
+      release.Flags.SynchronousDestroy = 1;
+      release.AllocationCount = 1;
+      release.phAllocationList = &owned.allocation;
+      if (D3DKMTDestroyAllocation2(&release) != 0)
+         return wddm_lose_device(device);
+   }
+
+   if (owned.map) {
+      qcdx_mmap mapping = {};
+      mapping.addr = reinterpret_cast<uintptr_t>(owned.map);
+      if (wddm_escape(*device, QCDX_NR_MUNMAP, &mapping) != 0)
+         return wddm_lose_device(device);
+   }
+   if (owned.handle) {
+      drm_gem_close close = {};
+      close.handle = owned.handle;
+      if (wddm_escape(*device, QCDX_NR_GEM_CLOSE, &close) != 0)
+         return wddm_lose_device(device);
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+wddm_bind_bo(tu_wddm_device *device, tu_wddm_bo *bo, bool gpu_read_only)
+{
+   qcdx_mmap mapping = {};
+   mapping.offset = uint64_t(bo->handle) << 12;
+   mapping.size = bo->size;
+   if (wddm_escape(*device, QCDX_NR_MMAP, &mapping) != 0 || !mapping.addr)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   bo->map = reinterpret_cast<void *>(uintptr_t(mapping.addr));
+
+   qcdx_alloc desc = {};
+   desc.magic = QCDX_ALLOC_MAGIC;
+   desc.kind = QCDX_ALLOC_UMD;
+   desc.bo = bo->handle;
+   desc.size = bo->size;
+   desc.flags = QCDX_ALLOC_F_GPUVA_BACKING;
+   D3DDDI_ALLOCATIONINFO2 info = {};
+   info.pSystemMem = bo->map;
+   info.pPrivateDriverData = &desc;
+   info.PrivateDriverDataSize = sizeof(desc);
+   D3DKMT_CREATEALLOCATION allocate = {};
+   allocate.hDevice = device->device;
+   allocate.NumAllocations = 1;
+   allocate.pAllocationInfo2 = &info;
+   if (!wddm_device_status(*device, D3DKMTCreateAllocation2(&allocate)))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   bo->allocation = info.hAllocation;
+
+   D3DDDI_MAPGPUVIRTUALADDRESS map = {};
+   map.hPagingQueue = device->paging.hPagingQueue;
+   map.hAllocation = bo->allocation;
+   map.MinimumAddress = device->minimum_address;
+   map.SizeInPages = bo->size >> 12;
+   map.Protection.Write = !gpu_read_only;
+   map.Protection.Execute = 1;
+   NTSTATUS status = D3DKMTMapGpuVirtualAddress(&map);
+   if (!wddm_device_status(*device, status))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   bo->iova = map.VirtualAddress;
+
+   if (status == STATUS_PENDING) {
+      VkResult result = wddm_wait_paging(device, map.PagingFenceValue);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   drm_msm_gem_info bind = {};
+   bind.handle = bo->handle;
+   bind.info = MSM_INFO_SET_IOVA;
+   bind.value = bo->iova;
+   if (!bo->iova || wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_INFO, &bind) != 0)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   return VK_SUCCESS;
+}
+
+VkResult
+tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *out, bool gpu_read_only)
+{
+   *out = {};
+   if (device->lost)
+      return VK_ERROR_DEVICE_LOST;
+   if (!size || size > TU_WDDM_MAX_BO_SIZE)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   drm_msm_gem_new request = {};
+   request.size = (size + 4095) & ~UINT64_C(4095);
+   request.flags = MSM_BO_WC | (gpu_read_only ? MSM_BO_GPU_READONLY : 0);
+   if (wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, &request) != 0)
+      return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   tu_wddm_bo bo = {};
+   bo.handle = request.handle;
+   bo.size = request.size;
+   VkResult result = wddm_bind_bo(device, &bo, gpu_read_only);
+   if (result != VK_SUCCESS) {
+      VkResult cleanup = tu_wddm_bo_destroy(device, &bo);
+      return cleanup == VK_SUCCESS ? result : cleanup;
+   }
+
+   *out = bo;
+   return VK_SUCCESS;
+}
+
+static VkResult
+wddm_execute(tu_wddm_device *device, drm_msm_gem_submit *batch, uint64_t address, uint32_t bytes)
+{
+   int err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT, batch, device->context);
+   if (err == -12)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (err == -22 || err == -2 || err == -13)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (err)
+      return wddm_lose_device(device);
+   if (!batch->fence)
+      return wddm_lose_device(device);
+
+   qcdx_render_command ticket = {QCDX_ESC_MAGIC, QCDX_RENDER_SUBMIT_GPUVA, batch->fence, {0}};
+   D3DKMT_SUBMITCOMMAND submit = {};
+   submit.Commands = address;
+   submit.CommandLength = bytes;
+   submit.BroadcastContextCount = 1;
+   submit.BroadcastContext[0] = device->context;
+   submit.pPrivateDriverData = &ticket;
+   submit.PrivateDriverDataSize = sizeof(ticket);
+   NTSTATUS status = D3DKMTSubmitCommand(&submit);
+   if (status != STATUS_SUCCESS) {
+      wddm_device_status(*device, status);
+      ticket.operation = QCDX_RENDER_SUBMIT;
+      if (device->lost || wddm_escape(*device, QCDX_NR_CANCEL_SUBMIT, &ticket, device->context))
+         return wddm_lose_device(device);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   drm_msm_wait_fence wait = {};
+   wait.fence = batch->fence;
+   do {
+      err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, device->context);
+   } while (err == -11 && tu_wddm_device_check_status(device) == VK_SUCCESS);
+   return err ? wddm_lose_device(device) : VK_SUCCESS;
+}
+
+VkResult
+tu_wddm_device_check_status(tu_wddm_device *device)
+{
+   if (device->lost)
+      return VK_ERROR_DEVICE_LOST;
+   D3DKMT_GETDEVICESTATE state = {};
+   state.hDevice = device->device;
+   state.StateType = D3DKMT_DEVICESTATE_EXECUTION;
+   if (D3DKMTGetDeviceState(&state) != STATUS_SUCCESS ||
+       state.ExecutionState != D3DKMT_DEVICEEXECUTION_ACTIVE)
+      return wddm_lose_device(device);
+   return VK_SUCCESS;
+}
+
+static VkResult
+wddm_ensure_context(tu_wddm_device *device)
+{
+   if (device->lost)
+      return VK_ERROR_DEVICE_LOST;
+   if (device->context)
+      return VK_SUCCESS;
+   D3DKMT_CREATECONTEXTVIRTUAL create = {};
+   create.hDevice = device->device;
+   create.EngineAffinity = 1;
+   create.ClientHint = D3DKMT_CLIENTHINT_VULKAN;
+   if (!wddm_device_status(*device, D3DKMTCreateContextVirtual(&create)))
+      return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_INITIALIZATION_FAILED;
+   device->context = create.hContext;
+   return VK_SUCCESS;
+}
+
+VkResult
+tu_wddm_context_create(tu_wddm_device *device)
+{
+   std::lock_guard<std::mutex> lock(device->submit_mutex);
+   return wddm_ensure_context(device);
+}
+
+VkResult
+tu_wddm_submit_and_wait(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
+                        uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count)
+{
+   std::lock_guard<std::mutex> lock(device->submit_mutex);
+   if (device->lost)
+      return VK_ERROR_DEVICE_LOST;
+   if (!bos || !bo_count || bo_count > QCDX_MAX_SUBMIT_BOS || !ibs || !ib_count || ib_count > TU_WDDM_MAX_IBS)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   std::unique_ptr<D3DKMT_HANDLE[]> allocations(new (std::nothrow) D3DKMT_HANDLE[bo_count]);
+   std::unique_ptr<drm_msm_gem_submit_bo[]> buffers(new (std::nothrow) drm_msm_gem_submit_bo[bo_count]);
+   std::unique_ptr<drm_msm_gem_submit_cmd[]> cmds(new (std::nothrow) drm_msm_gem_submit_cmd[ib_count]{});
+   if (!allocations || !buffers || !cmds)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   for (uint32_t i = 0; i < bo_count; ++i) {
+      const tu_wddm_bo *bo = bos[i].bo;
+      if (!bo || !bo->allocation || !bo->handle || !bo->iova)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      allocations[i] = bo->allocation;
+      buffers[i] = {uint32_t(MSM_SUBMIT_BO_READ | (bos[i].write ? MSM_SUBMIT_BO_WRITE : 0)),
+                    bo->handle, bo->iova};
+   }
+   for (uint32_t i = 0; i < ib_count; ++i) {
+      const tu_wddm_ib &ib = ibs[i];
+      if (ib.bo_index >= bo_count || !ib.size || ((ib.offset | ib.size) & 3))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      const uint32_t size = bos[ib.bo_index].bo->size;
+      if (ib.offset > size || ib.size > size - ib.offset)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      cmds[i].type = MSM_SUBMIT_CMD_BUF;
+      cmds[i].submit_idx = ib.bo_index;
+      cmds[i].submit_offset = ib.offset;
+      cmds[i].size = ib.size;
+   }
+
+   VkResult ctx = wddm_ensure_context(device);
+   if (ctx != VK_SUCCESS)
+      return ctx;
+
+   D3DDDI_MAKERESIDENT resident = {};
+   resident.hPagingQueue = device->paging.hPagingQueue;
+   resident.NumAllocations = bo_count;
+   resident.AllocationList = allocations.get();
+   NTSTATUS status = D3DKMTMakeResident(&resident);
+   bool accepted = wddm_device_status(*device, status);
+   if (device->lost || resident.NumAllocations > bo_count ||
+       (!accepted && resident.NumAllocations == bo_count))
+      return wddm_lose_device(device);
+   if ((status == STATUS_PENDING || resident.PagingFenceValue) &&
+       wddm_wait_paging(device, resident.PagingFenceValue) != VK_SUCCESS)
+      return VK_ERROR_DEVICE_LOST;
+
+   VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (accepted && resident.NumAllocations == bo_count) {
+      drm_msm_gem_submit batch = {};
+      batch.flags = MSM_PIPE_3D0;
+      batch.nr_bos = bo_count;
+      batch.bos = reinterpret_cast<uintptr_t>(buffers.get());
+      batch.nr_cmds = ib_count;
+      batch.cmds = reinterpret_cast<uintptr_t>(cmds.get());
+      batch.fence_fd = -1;
+      uint64_t address = bos[ibs[0].bo_index].bo->iova + ibs[0].offset;
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      result = wddm_execute(device, &batch, address, ibs[0].size);
+   }
+   if (!device->lost && resident.NumAllocations) {
+      D3DKMT_EVICT evict = {};
+      evict.hDevice = device->device;
+      evict.NumAllocations = resident.NumAllocations;
+      evict.AllocationList = allocations.get();
+      if (D3DKMTEvict(&evict) != STATUS_SUCCESS)
+         return wddm_lose_device(device);
+   }
+   return result;
+}

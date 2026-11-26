@@ -103,6 +103,9 @@ struct tu_physical_device
    struct wsi_device wsi_device;
 
    char fd_path[20];
+#ifdef TU_HAS_WDDM
+   uint64_t wddm_luid;
+#endif
    int local_fd;
    bool has_local;
    int64_t local_major;
@@ -318,6 +321,9 @@ struct tu_device
 
    struct tu_physical_device *physical_device;
    uint32_t device_idx;
+#ifdef TU_HAS_WDDM
+   struct tu_wddm_backend *wddm;
+#endif
    int fd;
 
    struct ir3_compiler *compiler;
