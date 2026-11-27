@@ -60,11 +60,17 @@ extern "C" {
  * equivalent /alternatename.
  */
 % if tmpl_prefix:
-#if (!defined(_MSC_VER) || defined(__clang__)) && defined(VK_ENTRY_USE_WEAK)
+#if defined(_M_ARM64EC) && defined(__clang__) && defined(VK_ENTRY_USE_WEAK)
+#define VK_ENTRY_WEAK __attribute__((weak, alias("vk_entrypoint_stub")))
+#define VK_ENTRY_TEMPLATE template <>
+#elif (!defined(_MSC_VER) || defined(__clang__)) && defined(VK_ENTRY_USE_WEAK)
 % else:
 #if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
 % endif
 #define VK_ENTRY_WEAK __attribute__ ((weak))
+% if tmpl_prefix:
+#define VK_ENTRY_TEMPLATE extern template
+% endif
 #else
 #define VK_ENTRY_WEAK
 #endif
@@ -162,6 +168,16 @@ TEMPLATE_C = Template(COPYRIGHT + """
 #define VK_ENTRY_USE_WEAK 1
 #include "${header}"
 
+% if tmpl_prefix:
+#if defined(_M_ARM64EC) && defined(__clang__)
+#include "util/macros.h"
+extern "C" __attribute__((weak)) VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+{
+   UNREACHABLE("Entrypoint not implemented");
+}
+#endif
+% endif
+
 /* Weak aliases for all potential implementations. These will resolve to
  * NULL if they're not defined, which lets the resolve_entrypoint() function
  * either pick the correct entry point.
@@ -194,10 +210,10 @@ TEMPLATE_C = Template(COPYRIGHT + """
 #endif
 #endif
 #else
-    % if entrypoints == device_entrypoints:
+    % if entrypoints == device_entrypoints and p == prefixes[0]:
       % for v in tmpl_variants:
-    extern template
-    VKAPI_ATTR __attribute__ ((weak)) ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
+    VK_ENTRY_TEMPLATE
+    VKAPI_ATTR VK_ENTRY_WEAK ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
       % endfor
     % endif
 #endif

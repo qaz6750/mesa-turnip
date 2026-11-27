@@ -576,7 +576,7 @@ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
 static const void *get_function_target(const void *func)
 {
    const uint8_t *address = func;
-#ifdef _M_X64
+#if defined(_M_X64) && !defined(_M_ARM64EC)
    /* Incremental linking may indirect through relative jump */
    if (*address == 0xE9)
    {
