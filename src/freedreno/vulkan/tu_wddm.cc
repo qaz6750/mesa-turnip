@@ -302,6 +302,11 @@ wddm_bind_bo(tu_wddm_device *device, tu_wddm_bo *bo, bool gpu_read_only)
    mapping.size = bo->size;
    if (wddm_escape(*device, QCDX_NR_MMAP, &mapping) != 0 || !mapping.addr)
       return VK_ERROR_MEMORY_MAP_FAILED;
+   if (mapping.addr > UINTPTR_MAX || bo->size - 1 > UINTPTR_MAX - mapping.addr) {
+      if (wddm_escape(*device, QCDX_NR_MUNMAP, &mapping) != 0)
+         return wddm_lose_device(device);
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   }
    bo->map = reinterpret_cast<void *>(uintptr_t(mapping.addr));
 
    qcdx_alloc desc = {};
