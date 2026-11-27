@@ -16,13 +16,25 @@ struct wddm_bo {
    bool writable;
 };
 
+struct wddm_retirement {
+   std::unique_ptr<tu_wddm_submit_bo[]> bos;
+   uint32_t bo_count = 0;
+   std::unique_ptr<HANDLE[]> events;
+   uint32_t event_count = 0;
+};
+
 struct tu_wddm_backend {
    tu_wddm_device *device;
    list_head bos;
    unsigned bo_count;
+   PTP_WORK worker;
+   uint32_t serial;
+   volatile LONG completed;
+   wddm_retirement retirement;
 };
 
 struct wddm_sync : vk_sync {
+   HANDLE pending;
    HANDLE event;
 };
 
@@ -31,33 +43,45 @@ sync_init(vk_device *, vk_sync *sync, uint64_t value)
 {
    auto *s = static_cast<wddm_sync *>(sync);
    s->event = CreateEventW(nullptr, TRUE, value != 0, nullptr);
-   return s->event ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!s->event)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   s->pending = CreateEventW(nullptr, TRUE, value != 0, nullptr);
+   if (!s->pending) {
+      CloseHandle(s->event);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   return VK_SUCCESS;
 }
 
 static void
 sync_finish(vk_device *, vk_sync *sync)
 {
-   CloseHandle(static_cast<wddm_sync *>(sync)->event);
+   auto *s = static_cast<wddm_sync *>(sync);
+   CloseHandle(s->event);
+   CloseHandle(s->pending);
 }
 
 static VkResult
 sync_signal(vk_device *device, vk_sync *sync, uint64_t)
 {
-   return SetEvent(static_cast<wddm_sync *>(sync)->event) ? VK_SUCCESS :
+   auto *s = static_cast<wddm_sync *>(sync);
+   return SetEvent(s->pending) && SetEvent(s->event) ? VK_SUCCESS :
       vk_device_set_lost(device, "WDDM completion event signal failed");
 }
 
 static VkResult
 sync_reset(vk_device *device, vk_sync *sync)
 {
-   return ResetEvent(static_cast<wddm_sync *>(sync)->event) ? VK_SUCCESS :
+   auto *s = static_cast<wddm_sync *>(sync);
+   return ResetEvent(s->pending) && ResetEvent(s->event) ? VK_SUCCESS :
       vk_device_set_lost(device, "WDDM completion event reset failed");
 }
 
 static VkResult
-sync_wait(vk_device *device, vk_sync *sync, uint64_t, vk_sync_wait_flags, uint64_t deadline)
+sync_wait(vk_device *device, vk_sync *sync, uint64_t, vk_sync_wait_flags flags, uint64_t deadline)
 {
-   HANDLE event = static_cast<wddm_sync *>(sync)->event;
+   auto *s = static_cast<wddm_sync *>(sync);
+   HANDLE event = (flags & VK_SYNC_WAIT_PENDING) ? s->pending : s->event;
    for (;;) {
       if (vk_device_is_lost(device))
          return VK_ERROR_DEVICE_LOST;
@@ -89,6 +113,9 @@ static const vk_sync_type wddm_sync_type = {
    .wait = sync_wait,
 };
 
+static void CALLBACK
+retire_submit(PTP_CALLBACK_INSTANCE, void *data, PTP_WORK);
+
 static VkResult
 device_init(tu_device *dev)
 {
@@ -100,15 +127,28 @@ device_init(tu_device *dev)
       delete backend;
       return result;
    }
+   backend->worker = CreateThreadpoolWork(retire_submit, dev, nullptr);
+   if (!backend->worker) {
+      tu_wddm_device_destroy(backend->device);
+      delete backend;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    list_inithead(&backend->bos);
    dev->fd = -1;
    dev->wddm = backend;
    return VK_SUCCESS;
 }
 
+void
+tu_wddm_drain(tu_wddm_backend *backend)
+{
+   WaitForThreadpoolWorkCallbacks(backend->worker, FALSE);
+}
+
 static void
 device_finish(tu_device *dev)
 {
+   CloseThreadpoolWork(dev->wddm->worker);
    tu_wddm_device_destroy(dev->wddm->device);
    delete dev->wddm;
 }
@@ -162,21 +202,69 @@ bo_init(tu_device *dev, vk_object_base *base, tu_bo **out, uint64_t size, uint64
    return VK_SUCCESS;
 }
 
+static bool
+unreference_bo_locked(tu_device *dev, wddm_bo *bo)
+{
+   if (!p_atomic_dec_zero(&bo->base.refcnt))
+      return false;
+   list_del(&bo->link);
+   --dev->wddm->bo_count;
+   return true;
+}
+
+static void
+destroy_bo(tu_device *dev, wddm_bo *bo)
+{
+   tu_dump_bo_del(dev, &bo->base);
+   tu_debug_bos_del(dev, &bo->base);
+   if (tu_wddm_bo_destroy(dev->wddm->device, &bo->storage) != VK_SUCCESS)
+      vk_device_set_lost(&dev->vk, "WDDM buffer teardown failed");
+   delete bo;
+}
+
 static void
 bo_finish(tu_device *dev, tu_bo *base)
 {
    auto *bo = container_of(base, wddm_bo, base);
-   if (!p_atomic_dec_zero(&bo->base.refcnt))
-      return;
    mtx_lock(&dev->bo_mutex);
-   list_del(&bo->link);
-   --dev->wddm->bo_count;
+   bool last = unreference_bo_locked(dev, bo);
    mtx_unlock(&dev->bo_mutex);
-   tu_dump_bo_del(dev, base);
-   tu_debug_bos_del(dev, base);
-   if (tu_wddm_bo_destroy(dev->wddm->device, &bo->storage) != VK_SUCCESS)
-      vk_device_set_lost(&dev->vk, "WDDM buffer teardown failed");
-   delete bo;
+   if (last)
+      destroy_bo(dev, bo);
+}
+
+static void
+finish_retirement(tu_device *dev, bool signal)
+{
+   auto &retirement = dev->wddm->retirement;
+   uint32_t final_count = 0;
+   mtx_lock(&dev->bo_mutex);
+   for (uint32_t i = 0; i < retirement.bo_count; ++i) {
+      auto *bo = container_of(retirement.bos[i].bo, wddm_bo, storage);
+      if (unreference_bo_locked(dev, bo))
+         retirement.bos[final_count++] = retirement.bos[i];
+   }
+   mtx_unlock(&dev->bo_mutex);
+   for (uint32_t i = 0; i < final_count; ++i)
+      destroy_bo(dev, container_of(retirement.bos[i].bo, wddm_bo, storage));
+   for (uint32_t i = 0; i < retirement.event_count; ++i) {
+      if (signal && !SetEvent(retirement.events[i]))
+         vk_device_set_lost(&dev->vk, "WDDM completion event signal failed");
+      CloseHandle(retirement.events[i]);
+   }
+   retirement = {};
+}
+
+static void CALLBACK
+retire_submit(PTP_CALLBACK_INSTANCE, void *data, PTP_WORK)
+{
+   auto *dev = static_cast<tu_device *>(data);
+   VkResult result = tu_wddm_retire(dev->wddm->device);
+   if (result != VK_SUCCESS)
+      vk_device_set_lost(&dev->vk, "WDDM submission retirement failed (%d)", result);
+   finish_retirement(dev, result == VK_SUCCESS);
+   InterlockedExchange(&dev->wddm->completed, dev->wddm->serial);
+   WakeByAddressAll((void *)&dev->wddm->completed);
 }
 
 struct wddm_submit {
@@ -212,32 +300,54 @@ submit_add_entries(tu_device *, void *data, tu_cs_entry *entries, unsigned count
 }
 
 static VkResult
-execute_entries(tu_device *dev, wddm_submit *submit)
+submit_entries(tu_device *dev, wddm_submit *submit, struct vk_sync_signal *signals, uint32_t signal_count)
 {
-   unsigned count = util_dynarray_num_elements(&submit->entries, tu_cs_entry);
-   if (!count)
-      return VK_SUCCESS;
-   unsigned bo_count = dev->wddm->bo_count;
-   std::unique_ptr<tu_wddm_submit_bo[]> bos(new (std::nothrow) tu_wddm_submit_bo[bo_count]);
-   if (!bos)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   unsigned i = 0;
-   list_for_each_entry(wddm_bo, bo, &dev->wddm->bos, link) {
-      bo->base.submit_bo_list_idx = i;
-      bos[i++] = {&bo->storage, bo->writable};
+   auto *backend = dev->wddm;
+   auto &retirement = backend->retirement;
+   if (signal_count) {
+      retirement.events.reset(new (std::nothrow) HANDLE[signal_count]);
+      if (!retirement.events)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      for (uint32_t i = 0; i < signal_count; ++i) {
+         auto *s = static_cast<wddm_sync *>(signals[i].sync);
+         if (!DuplicateHandle(GetCurrentProcess(), s->event, GetCurrentProcess(), &retirement.events[i],
+                              EVENT_MODIFY_STATE, FALSE, 0))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         ++retirement.event_count;
+         if (!ResetEvent(s->pending) || !ResetEvent(retirement.events[i]))
+            return VK_ERROR_DEVICE_LOST;
+      }
    }
+   mtx_lock(&dev->bo_mutex);
+   retirement.bos.reset(new (std::nothrow) tu_wddm_submit_bo[backend->bo_count]);
+   if (!retirement.bos) {
+      mtx_unlock(&dev->bo_mutex);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   list_for_each_entry(wddm_bo, bo, &backend->bos, link) {
+      tu_bo_get_ref(&bo->base);
+      bo->base.submit_bo_list_idx = retirement.bo_count;
+      retirement.bos[retirement.bo_count++] = {&bo->storage, bo->writable};
+   }
+   mtx_unlock(&dev->bo_mutex);
 
+   unsigned count = util_dynarray_num_elements(&submit->entries, tu_cs_entry);
    auto *entries = static_cast<const tu_cs_entry *>(util_dynarray_begin(&submit->entries));
    tu_wddm_ib ibs[TU_WDDM_MAX_IBS];
    while (count) {
       unsigned n = MIN2(count, ARRAY_SIZE(ibs));
       for (unsigned j = 0; j < n; ++j)
          ibs[j] = {entries[j].bo->submit_bo_list_idx, entries[j].offset, entries[j].size};
-      VkResult result = tu_wddm_submit_and_wait(dev->wddm->device, bos.get(), bo_count, ibs, n);
+      VkResult result = tu_wddm_submit(backend->device, retirement.bos.get(), retirement.bo_count, ibs, n);
       if (result != VK_SUCCESS)
-         return vk_device_set_lost(&dev->vk, "WDDM queue submission failed (%d)", result);
+         return result;
       count -= n;
       entries += n;
+      if (count) {
+         result = tu_wddm_retire(backend->device);
+         if (result != VK_SUCCESS)
+            return result;
+      }
    }
    return VK_SUCCESS;
 }
@@ -253,12 +363,43 @@ queue_submit(tu_queue *queue, void *data, struct vk_sync_wait *waits, uint32_t w
    VkResult result = vk_sync_wait_many(&dev->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
    if (result != VK_SUCCESS)
       return result;
-   mtx_lock(&dev->bo_mutex);
-   result = execute_entries(dev, submit);
-   mtx_unlock(&dev->bo_mutex);
-   if (result == VK_SUCCESS)
-      result = vk_sync_signal_many(&dev->vk, signal_count, signals);
-   return result;
+   tu_wddm_drain(dev->wddm);
+   if (vk_device_is_lost(&dev->vk))
+      return VK_ERROR_DEVICE_LOST;
+   if (!util_dynarray_num_elements(&submit->entries, tu_cs_entry))
+      return vk_sync_signal_many(&dev->vk, signal_count, signals);
+   result = submit_entries(dev, submit, signals, signal_count);
+   if (result != VK_SUCCESS) {
+      finish_retirement(dev, false);
+      return vk_device_set_lost(&dev->vk, "WDDM queue submission failed (%d)", result);
+   }
+   queue->fence = ++dev->wddm->serial;
+   bool pending = true;
+   for (uint32_t i = 0; i < signal_count; ++i)
+      if (!SetEvent(static_cast<wddm_sync *>(signals[i].sync)->pending))
+         pending = false;
+   SubmitThreadpoolWork(dev->wddm->worker);
+   return pending ? VK_SUCCESS : vk_device_set_lost(&dev->vk, "WDDM pending event signal failed");
+}
+
+static VkResult
+queue_wait_fence(tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
+{
+   auto *dev = queue->device;
+   auto *completed = &dev->wddm->completed;
+   uint64_t deadline = os_time_get_absolute_timeout(timeout_ns);
+   while (!vk_device_is_lost(&dev->vk)) {
+      LONG seen = InterlockedCompareExchange(completed, 0, 0);
+      if (int32_t(fence - uint32_t(seen)) <= 0)
+         return VK_SUCCESS;
+      uint64_t now = os_time_get_nano();
+      if (now >= deadline)
+         return VK_TIMEOUT;
+      DWORD ms = DIV_ROUND_UP(MIN2(deadline - now, UINT64_C(1000000000)), UINT64_C(1000000));
+      if (!WaitOnAddress(completed, &seen, sizeof(seen), ms) && GetLastError() != ERROR_TIMEOUT)
+         return vk_device_set_lost(&dev->vk, "WDDM queue fence wait failed");
+   }
+   return VK_ERROR_DEVICE_LOST;
 }
 
 static const tu_knl wddm_knl = {
@@ -282,9 +423,7 @@ static const tu_knl wddm_knl = {
    .submit_finish = submit_finish,
    .submit_add_entries = submit_add_entries,
    .queue_submit = queue_submit,
-   .queue_wait_fence = [](tu_queue *queue, uint32_t, uint64_t) {
-      return device_status(queue->device);
-   },
+   .queue_wait_fence = queue_wait_fence,
 };
 
 struct adapter_list {

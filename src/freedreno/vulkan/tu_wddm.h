@@ -19,6 +19,7 @@ struct tu_wddm_adapter {
 enum { TU_WDDM_MAX_IBS = 512, TU_WDDM_MAX_BO_SIZE = 64 * 1024 * 1024 };
 
 struct tu_wddm_device;
+struct tu_wddm_backend;
 
 struct tu_wddm_bo {
    uint32_t handle;
@@ -29,7 +30,7 @@ struct tu_wddm_bo {
 };
 
 struct tu_wddm_submit_bo {
-   const tu_wddm_bo *bo;
+   tu_wddm_bo *bo;
    bool write;
 };
 
@@ -40,14 +41,16 @@ struct tu_wddm_ib {
 };
 
 VkResult tu_wddm_device_create(uint64_t luid, tu_wddm_device **out);
+void tu_wddm_drain(tu_wddm_backend *backend);
 VkResult tu_wddm_device_check_status(tu_wddm_device *device);
 VkResult tu_wddm_context_create(tu_wddm_device *device);
 void tu_wddm_device_destroy(tu_wddm_device *device);
 VkResult tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *bo,
                            bool gpu_read_only = false);
 VkResult tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo);
-VkResult tu_wddm_submit_and_wait(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
-                                 uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count);
+VkResult tu_wddm_retire(tu_wddm_device *device);
+VkResult tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
+                        uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count);
 
 VkResult tu_wddm_enumerate_adapters(void *data,
                                     VkResult (*add)(void *, const tu_wddm_adapter *));

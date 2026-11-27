@@ -6,6 +6,7 @@
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
 #include <d3dkmthk.h>
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -21,11 +22,25 @@ struct tu_wddm_device {
    D3DKMT_CREATEPAGINGQUEUE paging;
    D3DKMT_HANDLE context;
    std::mutex submit_mutex;
+   std::mutex residency_mutex;
+   std::unique_ptr<D3DKMT_HANDLE[]> cached_allocations;
+   uint32_t cached_count = 0;
+   uint64_t trim_serial = 0;
+   void *trim_handle = nullptr;
+   uint32_t pending_fence = 0;
+   uint32_t active_count = 0, cacheable_count = 0;
+   uint64_t active_serial = 0;
+   std::unique_ptr<D3DKMT_HANDLE[]> active_allocations;
    uint64_t minimum_address;
    std::atomic<bool> lost{false};
 
    ~tu_wddm_device()
    {
+      if (trim_handle) {
+         D3DKMT_UNREGISTERTRIMNOTIFICATION unregister = {};
+         unregister.Handle = trim_handle;
+         D3DKMTUnregisterTrimNotification(&unregister);
+      }
       if (context) {
          D3DKMT_DESTROYCONTEXT destroy = {context};
          D3DKMTDestroyContext(&destroy);
@@ -182,6 +197,31 @@ tu_wddm_enumerate_adapters(void *data, VkResult (*add)(void *, const tu_wddm_ada
    return result;
 }
 
+static bool
+wddm_evict(tu_wddm_device *device, const D3DKMT_HANDLE *allocations, uint32_t count)
+{
+   if (!count)
+      return true;
+   D3DKMT_EVICT evict = {};
+   evict.hDevice = device->device;
+   evict.NumAllocations = count;
+   evict.AllocationList = allocations;
+   if (D3DKMTEvict(&evict) == STATUS_SUCCESS)
+      return true;
+   device->lost = true;
+   return false;
+}
+
+static void APIENTRY
+wddm_trim(D3DKMT_TRIMNOTIFICATION *notification)
+{
+   auto *device = static_cast<tu_wddm_device *>(notification->Context);
+   std::lock_guard<std::mutex> lock(device->residency_mutex);
+   ++device->trim_serial;
+   wddm_evict(device, device->cached_allocations.get(), device->cached_count);
+   device->cached_count = 0;
+}
+
 VkResult
 tu_wddm_device_create(uint64_t adapter_luid, tu_wddm_device **out)
 {
@@ -214,6 +254,14 @@ tu_wddm_device_create(uint64_t adapter_luid, tu_wddm_device **out)
       delete device;
       return result;
    }
+
+   D3DKMT_REGISTERTRIMNOTIFICATION trim = {};
+   trim.AdapterLuid = luid;
+   trim.hDevice = device->device;
+   trim.Callback = wddm_trim;
+   trim.Context = device;
+   if (D3DKMTRegisterTrimNotification(&trim) == STATUS_SUCCESS)
+      device->trim_handle = trim.Handle;
 
    *out = device;
    return VK_SUCCESS;
@@ -258,6 +306,21 @@ tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo)
    *bo = {};
    if (device->lost)
       return VK_ERROR_DEVICE_LOST;
+
+   if (owned.allocation) {
+      std::lock_guard<std::mutex> lock(device->residency_mutex);
+      auto *cached = device->cached_allocations.get();
+      if (device->cached_count) {
+         auto *end = cached + device->cached_count;
+         auto *entry = std::find(cached, end, owned.allocation);
+         if (entry != end) {
+            if (!wddm_evict(device, entry, 1))
+               return VK_ERROR_DEVICE_LOST;
+            std::move(entry + 1, end, entry);
+            --device->cached_count;
+         }
+      }
+   }
 
    if (owned.iova) {
       D3DKMT_FREEGPUVIRTUALADDRESS release = {};
@@ -412,12 +475,34 @@ wddm_execute(tu_wddm_device *device, drm_msm_gem_submit *batch, uint64_t address
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
+   device->pending_fence = batch->fence;
+   return VK_SUCCESS;
+}
+
+VkResult
+tu_wddm_retire(tu_wddm_device *device)
+{
+   std::lock_guard<std::mutex> submit(device->submit_mutex);
    drm_msm_wait_fence wait = {};
-   wait.fence = batch->fence;
+   wait.fence = device->pending_fence;
+   if (!wait.fence || device->lost)
+      return VK_ERROR_DEVICE_LOST;
+   int err;
    do {
       err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, device->context);
    } while (err == -11 && tu_wddm_device_check_status(device) == VK_SUCCESS);
-   return err ? wddm_lose_device(device) : VK_SUCCESS;
+   if (err)
+      return wddm_lose_device(device);
+
+   std::lock_guard<std::mutex> residency(device->residency_mutex);
+   uint32_t keep = device->trim_handle && device->active_serial == device->trim_serial ?
+                   device->cacheable_count : 0;
+   if (!wddm_evict(device, device->active_allocations.get() + keep, device->active_count - keep))
+      return VK_ERROR_DEVICE_LOST;
+   device->cached_allocations = std::move(device->active_allocations);
+   device->cached_count = keep;
+   device->pending_fence = 0;
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -459,11 +544,11 @@ tu_wddm_context_create(tu_wddm_device *device)
 }
 
 VkResult
-tu_wddm_submit_and_wait(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
-                        uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count)
+tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
+               uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count)
 {
    std::lock_guard<std::mutex> lock(device->submit_mutex);
-   if (device->lost)
+   if (device->lost || device->pending_fence)
       return VK_ERROR_DEVICE_LOST;
    if (!bos || !bo_count || bo_count > QCDX_MAX_SUBMIT_BOS || !ibs || !ib_count || ib_count > TU_WDDM_MAX_IBS)
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -473,10 +558,16 @@ tu_wddm_submit_and_wait(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    std::unique_ptr<drm_msm_gem_submit_cmd[]> cmds(new (std::nothrow) drm_msm_gem_submit_cmd[ib_count]{});
    if (!allocations || !buffers || !cmds)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   constexpr uint64_t cache_limit = 64 * 1024 * 1024;
+   uint64_t bytes = 0;
+   uint32_t cacheable = 0;
    for (uint32_t i = 0; i < bo_count; ++i) {
       const tu_wddm_bo *bo = bos[i].bo;
       if (!bo || !bo->allocation || !bo->handle || !bo->iova)
          return VK_ERROR_INITIALIZATION_FAILED;
+      bytes += bo->size;
+      if (bytes <= cache_limit)
+         ++cacheable;
       allocations[i] = bo->allocation;
       buffers[i] = {uint32_t(MSM_SUBMIT_BO_READ | (bos[i].write ? MSM_SUBMIT_BO_WRITE : 0)),
                     bo->handle, bo->iova};
@@ -498,21 +589,41 @@ tu_wddm_submit_and_wait(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    if (ctx != VK_SUCCESS)
       return ctx;
 
+   uint64_t serial;
+   uint32_t reused;
+   {
+      std::lock_guard<std::mutex> residency(device->residency_mutex);
+      serial = device->trim_serial;
+      reused = device->cached_count;
+      if (reused > bo_count ||
+          (reused && memcmp(device->cached_allocations.get(), allocations.get(),
+                            reused * sizeof(allocations[0])))) {
+         if (!wddm_evict(device, device->cached_allocations.get(), reused))
+            return VK_ERROR_DEVICE_LOST;
+         reused = 0;
+      }
+      device->cached_count = 0;
+   }
+
    D3DDDI_MAKERESIDENT resident = {};
    resident.hPagingQueue = device->paging.hPagingQueue;
-   resident.NumAllocations = bo_count;
-   resident.AllocationList = allocations.get();
-   NTSTATUS status = D3DKMTMakeResident(&resident);
-   bool accepted = wddm_device_status(*device, status);
-   if (device->lost || resident.NumAllocations > bo_count ||
-       (!accepted && resident.NumAllocations == bo_count))
-      return wddm_lose_device(device);
-   if ((status == STATUS_PENDING || resident.PagingFenceValue) &&
-       wddm_wait_paging(device, resident.PagingFenceValue) != VK_SUCCESS)
-      return VK_ERROR_DEVICE_LOST;
+   resident.NumAllocations = bo_count - reused;
+   resident.AllocationList = allocations.get() + reused;
+   bool accepted = true;
+   if (resident.NumAllocations) {
+      NTSTATUS status = D3DKMTMakeResident(&resident);
+      accepted = wddm_device_status(*device, status);
+      if (device->lost || resident.NumAllocations > bo_count - reused ||
+          (!accepted && resident.NumAllocations == bo_count - reused))
+         return wddm_lose_device(device);
+      if ((status == STATUS_PENDING || resident.PagingFenceValue) &&
+          wddm_wait_paging(device, resident.PagingFenceValue) != VK_SUCCESS)
+         return VK_ERROR_DEVICE_LOST;
+   }
 
+   uint32_t active = reused + resident.NumAllocations;
    VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   if (accepted && resident.NumAllocations == bo_count) {
+   if (accepted && active == bo_count) {
       drm_msm_gem_submit batch = {};
       batch.flags = MSM_PIPE_3D0;
       batch.nr_bos = bo_count;
@@ -524,13 +635,13 @@ tu_wddm_submit_and_wait(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
       std::atomic_thread_fence(std::memory_order_seq_cst);
       result = wddm_execute(device, &batch, address, ibs[0].size);
    }
-   if (!device->lost && resident.NumAllocations) {
-      D3DKMT_EVICT evict = {};
-      evict.hDevice = device->device;
-      evict.NumAllocations = resident.NumAllocations;
-      evict.AllocationList = allocations.get();
-      if (D3DKMTEvict(&evict) != STATUS_SUCCESS)
-         return wddm_lose_device(device);
+   if (result == VK_SUCCESS) {
+      device->active_allocations = std::move(allocations);
+      device->active_count = active;
+      device->cacheable_count = cacheable;
+      device->active_serial = serial;
+   } else if (!device->lost && !wddm_evict(device, allocations.get(), active)) {
+      return VK_ERROR_DEVICE_LOST;
    }
    return result;
 }

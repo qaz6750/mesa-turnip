@@ -45,6 +45,9 @@
 #include "tu_rmv.h"
 #include "tu_tracepoints.h"
 #include "tu_wsi.h"
+#ifdef TU_HAS_WDDM
+#include "tu_wddm.h"
+#endif
 
 #ifdef TU_WSI_PLATFORM
 #include "wsi_common.h"
@@ -3348,6 +3351,10 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!device)
       return;
 
+#ifdef TU_HAS_WDDM
+   if (device->wddm)
+      tu_wddm_drain(device->wddm);
+#endif
    tu_memory_trace_finish(device);
 
    if (FD_RD_DUMP(ENABLE))
