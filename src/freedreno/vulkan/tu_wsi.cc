@@ -41,6 +41,23 @@ tu_wsi_init(struct tu_physical_device *physical_device)
    struct wsi_device_options options = {};
 #ifdef VK_USE_PLATFORM_WIN32_KHR
    options.sw_device = true;
+
+   struct vk_device_extension_table *ext = &physical_device->vk.supported_extensions;
+   ext->KHR_present_id = false;
+   ext->KHR_present_id2 = false;
+   ext->KHR_present_wait = false;
+   ext->KHR_present_wait2 = false;
+   ext->EXT_present_timing = false;
+   ext->GOOGLE_display_timing = false;
+
+   struct vk_features *features = &physical_device->vk.supported_features;
+   features->presentId = false;
+   features->presentId2 = false;
+   features->presentWait = false;
+   features->presentWait2 = false;
+   features->presentTiming = false;
+   features->presentAtRelativeTime = false;
+   features->presentAtAbsoluteTime = false;
 #endif
    result = wsi_device_init(&physical_device->wsi_device,
                             tu_physical_device_to_handle(physical_device),
