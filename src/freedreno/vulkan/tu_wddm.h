@@ -16,7 +16,7 @@ struct tu_wddm_adapter {
    uint32_t max_bos;
 };
 
-enum { TU_WDDM_MAX_IBS = 512, TU_WDDM_MAX_BO_SIZE = 64 * 1024 * 1024 };
+enum { TU_WDDM_MAX_IBS = 512, TU_WDDM_MAX_BO_SIZE = 256 * 1024 * 1024 };
 
 struct tu_wddm_device;
 struct tu_wddm_backend;
