@@ -569,17 +569,21 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    /* The trim callback can still evict the previous handle list. */
    auto *allocations = device->cached_allocations == storage.handles[0] ?
                        storage.handles[1] : storage.handles[0];
-   constexpr uint64_t cache_limit = 64 * 1024 * 1024;
-   uint64_t bytes = 0;
+   uint64_t cache_bytes_left = 64 * 1024 * 1024;
    uint32_t cacheable = 0;
+   uint32_t transient = bo_count;
    for (uint32_t i = 0; i < bo_count; ++i) {
       const tu_wddm_bo *bo = bos[i].bo;
       if (!bo || !bo->allocation || !bo->handle || !bo->iova)
          return VK_ERROR_INITIALIZATION_FAILED;
-      bytes += bo->size;
-      if (bytes <= cache_limit)
-         ++cacheable;
-      allocations[i] = bo->allocation;
+      /* VidMM handles can be partitioned independently of GEM submit indices.
+       * Leave room for later small BOs when an allocation exceeds the budget. */
+      if (bo->size <= cache_bytes_left) {
+         cache_bytes_left -= bo->size;
+         allocations[cacheable++] = bo->allocation;
+      } else {
+         allocations[--transient] = bo->allocation;
+      }
       storage.buffers[i] = {uint32_t(MSM_SUBMIT_BO_READ | (bos[i].write ? MSM_SUBMIT_BO_WRITE : 0)),
                             bo->handle, bo->iova};
    }
@@ -602,13 +606,14 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    {
       std::lock_guard<std::mutex> residency(device->residency_mutex);
       serial = device->trim_serial;
-      reused = device->cached_count;
-      if (reused > bo_count ||
-          (reused && memcmp(device->cached_allocations, allocations,
-                            reused * sizeof(allocations[0])))) {
-         if (!wddm_evict(device, device->cached_allocations, reused))
+      reused = std::min(device->cached_count, cacheable);
+      if (reused) {
+         auto same = std::mismatch(allocations, allocations + reused, device->cached_allocations);
+         reused = same.first - allocations;
+      }
+      if (reused < device->cached_count) {
+         if (!wddm_evict(device, device->cached_allocations + reused, device->cached_count - reused))
             return VK_ERROR_DEVICE_LOST;
-         reused = 0;
       }
       device->cached_count = 0;
    }
