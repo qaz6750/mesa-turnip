@@ -18,9 +18,9 @@ struct wddm_bo {
 
 struct wddm_retirement {
    std::unique_ptr<tu_wddm_submit_bo[]> bos;
-   uint32_t bo_count = 0;
+   uint32_t bo_count = 0, bo_capacity = 0;
    std::unique_ptr<HANDLE[]> events;
-   uint32_t event_count = 0;
+   uint32_t event_count = 0, event_capacity = 0;
 };
 
 struct tu_wddm_backend {
@@ -252,7 +252,8 @@ finish_retirement(tu_device *dev, bool signal)
          vk_device_set_lost(&dev->vk, "WDDM completion event signal failed");
       CloseHandle(retirement.events[i]);
    }
-   retirement = {};
+   retirement.bo_count = 0;
+   retirement.event_count = 0;
 }
 
 static void CALLBACK
@@ -299,14 +300,28 @@ submit_add_entries(tu_device *, void *data, tu_cs_entry *entries, unsigned count
       submit->out_of_memory = true;
 }
 
+/* The previous worker has released every BO and event before the next submit. */
+template<typename T>
+static bool
+reserve_retirement_array(std::unique_ptr<T[]> &array, uint32_t &capacity, uint32_t count)
+{
+   if (count <= capacity)
+      return true;
+   std::unique_ptr<T[]> next(new (std::nothrow) T[count]);
+   if (!next)
+      return false;
+   array = std::move(next);
+   capacity = count;
+   return true;
+}
+
 static VkResult
 submit_entries(tu_device *dev, wddm_submit *submit, struct vk_sync_signal *signals, uint32_t signal_count)
 {
    auto *backend = dev->wddm;
    auto &retirement = backend->retirement;
    if (signal_count) {
-      retirement.events.reset(new (std::nothrow) HANDLE[signal_count]);
-      if (!retirement.events)
+      if (!reserve_retirement_array(retirement.events, retirement.event_capacity, signal_count))
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       for (uint32_t i = 0; i < signal_count; ++i) {
          auto *s = static_cast<wddm_sync *>(signals[i].sync);
@@ -319,8 +334,7 @@ submit_entries(tu_device *dev, wddm_submit *submit, struct vk_sync_signal *signa
       }
    }
    mtx_lock(&dev->bo_mutex);
-   retirement.bos.reset(new (std::nothrow) tu_wddm_submit_bo[backend->bo_count]);
-   if (!retirement.bos) {
+   if (!reserve_retirement_array(retirement.bos, retirement.bo_capacity, backend->bo_count)) {
       mtx_unlock(&dev->bo_mutex);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
